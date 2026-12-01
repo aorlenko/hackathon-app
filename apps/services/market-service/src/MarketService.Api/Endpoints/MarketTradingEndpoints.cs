@@ -1,4 +1,6 @@
+using System.Security.Claims;
 using MarketService.Application.Abstractions;
+using MarketService.Application.Accounts;
 using MarketService.Application.Authorization;
 using MarketService.Application.Market;
 using MarketService.Application.Realtime;
@@ -17,14 +19,57 @@ public static class MarketTradingEndpoints
         group.MapPost("/listings/{listingId:guid}/accept", AcceptBidAsync);
         group.MapPost("/listings/{listingId:guid}/reject", RejectBidAsync);
         group.MapPost("/bids/{bidId:guid}/withdraw", WithdrawBidAsync);
+        group.MapGet("/trades/me", GetMyResaleTradesAsync);
         return group;
     }
 
-    private static async Task<IResult> GetListingsAsync(
+    private static async Task<IResult> GetMyResaleTradesAsync(
+        HttpContext httpContext,
         IMarketPetStore store,
         CancellationToken cancellationToken)
     {
-        var rows = await store.GetMarketListingsAsync(cancellationToken).ConfigureAwait(false);
+        if (CurrentUserProfileReader.Read(httpContext.User) is not { } profile)
+        {
+            return Results.Unauthorized();
+        }
+
+        var rows = await store
+            .GetResaleTradesForExternalUserAsync(profile.UserId, cancellationToken)
+            .ConfigureAwait(false);
+        var payload = rows.Select(r => new
+        {
+            tradeId = r.TradeId,
+            symbol = r.Symbol,
+            price = r.Price,
+            quantity = r.Quantity,
+            executedAtUtc = r.ExecutedAt,
+            buyerUserId = r.BuyerUserId,
+            sellerUserId = r.SellerUserId
+        });
+        return Results.Ok(payload);
+    }
+
+    private static async Task<IResult> GetListingsAsync(
+        HttpContext httpContext,
+        IMarketPetStore store,
+        CancellationToken cancellationToken)
+    {
+        Guid? viewerTraderId = null;
+        var sub = httpContext.User.FindFirst("sub")?.Value
+            ?? httpContext.User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (!string.IsNullOrWhiteSpace(sub))
+        {
+            var displayName = httpContext.User.FindFirst("name")?.Value
+                ?? httpContext.User.FindFirst(ClaimTypes.Name)?.Value
+                ?? httpContext.User.FindFirst("email")?.Value
+                ?? sub;
+            var email = UserEmailClaimResolver.TryResolve(httpContext.User);
+            viewerTraderId = await store
+                .EnsureLinkedTraderForUserAsync(sub, displayName, email, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var rows = await store.GetMarketListingsAsync(viewerTraderId, cancellationToken).ConfigureAwait(false);
         var payload = rows.Select(l => new
         {
             listingId = l.ListingId,
@@ -36,7 +81,9 @@ public static class MarketTradingEndpoints
             sellerEmail = l.SellerEmail,
             createdAt = l.CreatedAt,
             recentTradePriceForBreed = l.RecentTradePriceForBreed,
-            remainingNewSupplyForBreed = l.RemainingNewSupplyForBreed
+            remainingNewSupplyForBreed = l.RemainingNewSupplyForBreed,
+            activeBidAmount = l.ActiveBidAmount,
+            activeBidBuyerDisplayName = l.ActiveBidBuyerDisplayName
         });
         return Results.Ok(payload);
     }
@@ -158,7 +205,7 @@ public static class MarketTradingEndpoints
         if (result is ActiveBidPlaceResult pending)
         {
             await realtime.NotifyTraderSnapshotRefreshAsync(body.TraderId, cancellationToken).ConfigureAwait(false);
-            var listingRow = (await store.GetMarketListingsAsync(cancellationToken).ConfigureAwait(false))
+            var listingRow = (await store.GetMarketListingsAsync(cancellationToken: cancellationToken).ConfigureAwait(false))
                 .FirstOrDefault(l => l.ListingId == listingId);
             if (listingRow is not null)
             {
@@ -254,7 +301,9 @@ public static class MarketTradingEndpoints
             return guard;
         }
 
-        var ok = await handlers.RejectBidAsync(body.TraderId, listingId, cancellationToken).ConfigureAwait(false);
+        var (ok, buyerTraderId) = await handlers
+            .RejectBidAsync(body.TraderId, listingId, cancellationToken)
+            .ConfigureAwait(false);
         if (!ok)
         {
             return Results.Conflict(new { error = "no_pending_bid", message = "No active below-ask bid to reject." });
@@ -262,6 +311,12 @@ public static class MarketTradingEndpoints
 
         await realtime.NotifyMarketListingsRefreshAsync(cancellationToken).ConfigureAwait(false);
         await realtime.NotifyTraderSnapshotRefreshAsync(body.TraderId, cancellationToken).ConfigureAwait(false);
+        if (buyerTraderId.HasValue)
+        {
+            await realtime.NotifyTraderNotificationsAsync(buyerTraderId.Value, cancellationToken).ConfigureAwait(false);
+        }
+
+        await realtime.NotifyTraderNotificationsAsync(body.TraderId, cancellationToken).ConfigureAwait(false);
         return Results.NoContent();
     }
 

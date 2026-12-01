@@ -13,18 +13,18 @@ const RootIndex = () => {
       </section>
     );
   }
-  return <Navigate to="/pets/workspace" replace />;
+  return <Navigate to="/pets/primary-supply" replace />;
 };
-import { SettlementHistoryPage } from "./features/history/SettlementHistoryPage";
 import { TradeHistoryPage } from "./features/history/TradeHistoryPage";
 import {
   LeaderboardPage,
-  MarketListingsPage,
+  MyNotificationsPage,
   MyPetTraderProvider,
   MyPetsPage,
   PetAnalysisPage,
   PetTraderAuthSummaryMetrics,
-  TraderWorkspacePage,
+  PrimarySupplyMarketPage,
+  ResaleMarketplacePage,
 } from "./features/trading-pets";
 
 export const Header = () => {
@@ -32,52 +32,55 @@ export const Header = () => {
 
   return (
     <header className="app-header">
-      <div className="app-header__top">
-        <div className="app-header__brand">
-          <h1>Pet Ledger</h1>
-          <p className="muted">
-            Pet marketplace — primary supply, pets for sale from other traders, and settlement history.
-          </p>
-        </div>
-        <div className="auth-panel">
-          {auth.authError ? (
-            <p className="trading-pets-error small" role="alert">
-              {auth.authError}
-            </p>
-          ) : null}
-          {auth.isAuthenticated ? (
-            <>
-              <div className="auth-panel__summary">
-                <div className="auth-panel__identity">
-                  <strong className="auth-panel__name">{auth.displayName}</strong>
-                  <p className="muted small">
-                    {`Authenticated via ${auth.mode === "auth0" ? "Auth0" : "demo mode"}`}
-                  </p>
-                </div>
-                <PetTraderAuthSummaryMetrics />
+      <div className="app-header__inner">
+        <div className="app-header__top">
+          <div className="app-header__brand">
+            <div className="app-header__brand-row">
+              <span className="app-header__mark" aria-hidden="true" />
+              <div className="app-header__titles">
+                <p className="app-header__eyebrow">Trading</p>
+                <h1>Pet Ledger</h1>
               </div>
-              <button
-                className="secondary-button auth-panel__signout"
-                onClick={auth.logout}
-              >
-                Sign out
+            </div>
+            <p className="muted app-header__tagline">Primary supply, resale, notifications, and trade history.</p>
+          </div>
+          <div className="auth-panel">
+            {auth.authError ? (
+              <p className="trading-pets-error small" role="alert">
+                {auth.authError}
+              </p>
+            ) : null}
+            {auth.isAuthenticated ? (
+              <>
+                <div className="auth-panel__summary">
+                  <div className="auth-panel__identity">
+                    <strong className="auth-panel__name">{auth.displayName}</strong>
+                  </div>
+                  <PetTraderAuthSummaryMetrics />
+                </div>
+                <button
+                  className="secondary-button auth-panel__signout"
+                  onClick={auth.logout}
+                >
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <button className="primary-button" onClick={() => void auth.login()}>
+                {auth.mode === "auth0" ? "Sign in" : "Demo sign-in"}
               </button>
-            </>
-          ) : (
-            <button className="primary-button" onClick={() => void auth.login()}>
-              {auth.mode === "auth0" ? "Sign in" : "Demo sign-in"}
-            </button>
-          )}
+            )}
+          </div>
         </div>
+        <nav className="nav-links" aria-label="Primary">
+          <NavLink to="/pets/primary-supply">Primary supply market</NavLink>
+          <NavLink to="/pets/resale">Resale marketplace</NavLink>
+          <NavLink to="/pets/my-pets">My pets</NavLink>
+          <NavLink to="/pets/notifications">My notifications</NavLink>
+          <NavLink to="/pets/leaderboard">Leaderboard</NavLink>
+          <NavLink to="/history/trades">Trade history</NavLink>
+        </nav>
       </div>
-      <nav className="nav-links" aria-label="Primary">
-        <NavLink to="/pets/workspace">Pet trading</NavLink>
-        <NavLink to="/pets/my-pets">My pets</NavLink>
-        <NavLink to="/pets/market">Pets for sale</NavLink>
-        <NavLink to="/pets/leaderboard">Leaderboard</NavLink>
-        <NavLink to="/history/trades">Trade history</NavLink>
-        <NavLink to="/history/settlements">Settlement history</NavLink>
-      </nav>
     </header>
   );
 };
@@ -91,19 +94,19 @@ export const App = () => {
           <Route path="/" element={<RootIndex />} />
           <Route element={<ProtectedRoute />}>
             <Route path="/history/trades" element={<TradeHistoryPage />} />
-            <Route
-              path="/history/settlements"
-              element={<SettlementHistoryPage />}
-            />
+            <Route path="/history/settlements" element={<Navigate to="/history/trades" replace />} />
             <Route element={<MyPetTraderProvider />}>
-              <Route path="/pets/workspace" element={<TraderWorkspacePage />} />
+              <Route path="/pets/workspace" element={<Navigate to="/pets/primary-supply" replace />} />
+              <Route path="/pets/primary-supply" element={<PrimarySupplyMarketPage />} />
+              <Route path="/pets/resale" element={<ResaleMarketplacePage />} />
               <Route path="/pets/my-pets" element={<MyPetsPage />} />
-              <Route path="/pets/market" element={<MarketListingsPage />} />
+              <Route path="/pets/notifications" element={<MyNotificationsPage />} />
+              <Route path="/pets/market" element={<Navigate to="/pets/resale" replace />} />
               <Route path="/pets/leaderboard" element={<LeaderboardPage />} />
               <Route path="/pets/analysis/:petId" element={<PetAnalysisPage />} />
             </Route>
           </Route>
-          <Route path="*" element={<Navigate to="/pets/workspace" replace />} />
+          <Route path="*" element={<Navigate to="/pets/primary-supply" replace />} />
         </Routes>
       </main>
     </div>

@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using MarketService.Application.Abstractions;
+using MarketService.Application.Accounts;
 using MarketService.Application.Authorization;
+using MarketService.Application.Pets;
 
 namespace MarketService.Api.Endpoints;
 
@@ -31,7 +33,7 @@ public static class TradersSnapshotEndpoints
             ?? httpContext.User.FindFirst("email")?.Value
             ?? sub;
 
-        var email = CurrentUserProfileReader.TryGetEmailClaim(httpContext.User);
+        var email = UserEmailClaimResolver.TryResolve(httpContext.User);
 
         var traderId = await store.EnsureLinkedTraderForUserAsync(sub, displayName, email, cancellationToken)
             .ConfigureAwait(false);
@@ -73,6 +75,7 @@ public static class TradersSnapshotEndpoints
         {
             id = p.Id,
             breedName = p.BreedName,
+            breedImageUrl = PetBreedImageUrls.TryGetByBreedName(p.BreedName),
             ageYears = p.AgeYears,
             health = p.Health,
             currentDesirability = p.CurrentDesirability,

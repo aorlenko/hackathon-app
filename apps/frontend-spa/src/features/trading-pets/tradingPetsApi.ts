@@ -4,6 +4,8 @@ import { createHeaders, fetchJson } from "../../lib/http";
 export type BreedDto = {
   id: string;
   name: string;
+  /** Present when the server has a static image URL for this breed name. */
+  breedImageUrl?: string | null;
   category: string;
   lifespanYears: number;
   baselineDesirability: number;
@@ -15,6 +17,8 @@ export type BreedDto = {
 export type PetSummaryDto = {
   id: string;
   breedName: string;
+  /** Present when the server has a static image URL for this breed name. */
+  breedImageUrl?: string | null;
   ageYears: number;
   health: number;
   currentDesirability: number;
@@ -51,6 +55,9 @@ export type MarketListingDto = {
   createdAt: string;
   recentTradePriceForBreed: number | null;
   remainingNewSupplyForBreed: number;
+  /** Present only on your own listings: active below-ask bid the seller can accept or reject. */
+  activeBidAmount?: number | null;
+  activeBidBuyerDisplayName?: string | null;
 };
 
 export const getBreeds = (accessToken?: string) =>

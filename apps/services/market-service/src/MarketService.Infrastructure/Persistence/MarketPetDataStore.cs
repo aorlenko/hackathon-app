@@ -6,6 +6,7 @@ using MarketService.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Trading.Contracts.Events;
 using Trading.Contracts.Http;
 
 namespace MarketService.Infrastructure.Persistence;
@@ -16,17 +17,20 @@ public sealed class MarketPetDataStore : IMarketPetStore
     private readonly ILogger<MarketPetDataStore> _logger;
     private readonly TradingPetsOptions _options;
     private readonly IMarketRealtimeNotifier? _fundsRealtime;
+    private readonly ILifecycleEventPublisher? _lifecycle;
 
     public MarketPetDataStore(
         MarketDbContext db,
         ILogger<MarketPetDataStore> logger,
         IOptions<TradingPetsOptions> options,
-        IMarketRealtimeNotifier? fundsRealtime = null)
+        IMarketRealtimeNotifier? fundsRealtime = null,
+        ILifecycleEventPublisher? lifecycle = null)
     {
         _db = db;
         _logger = logger;
         _options = options.Value;
         _fundsRealtime = fundsRealtime;
+        _lifecycle = lifecycle;
     }
 
     public async Task<bool> IsAuthorizedTraderCommandAsync(
@@ -83,8 +87,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
             DisplayName = normalizedName,
             ExternalUserId = externalUserSub,
             AvailableCash = _options.InitialTraderCash,
-            LockedCash = 0,
-            CreatedAt = DateTimeOffset.UtcNow
+            LockedCash = 0
         };
 
         _db.Traders.Add(trader);
@@ -166,7 +169,6 @@ public sealed class MarketPetDataStore : IMarketPetStore
         }
 
         breed.Supply.RemainingCount -= quantity;
-        var now = DateTimeOffset.UtcNow;
         var pets = new List<Pet>();
         for (var i = 0; i < quantity; i++)
         {
@@ -178,8 +180,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
                 AgeYears = 0,
                 Health = 100m,
                 CurrentDesirability = breed.BaselineDesirability,
-                IsExpired = false,
-                CreatedAt = now
+                IsExpired = false
             };
             pets.Add(pet);
             _db.Pets.Add(pet);
@@ -276,7 +277,9 @@ public sealed class MarketPetDataStore : IMarketPetStore
             bidRows);
     }
 
-    public async Task<IReadOnlyList<MarketListingRow>> GetMarketListingsAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<MarketListingRow>> GetMarketListingsAsync(
+        Guid? viewerTraderId = null,
+        CancellationToken cancellationToken = default)
     {
         var listings = await _db.Listings
             .AsNoTracking()
@@ -315,7 +318,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
                 StringComparer.Ordinal);
         }
 
-        return listings
+        var rows = listings
             .Where(l => l.Pet?.Breed is not null && l.Seller is not null)
             .Select(l =>
             {
@@ -353,8 +356,54 @@ public sealed class MarketPetDataStore : IMarketPetStore
                     sellerEmail,
                     l.CreatedAt,
                     recent,
-                    breed.Supply?.RemainingCount ?? 0);
+                    breed.Supply?.RemainingCount ?? 0,
+                    null,
+                    null);
             })
+            .ToList();
+
+        if (!viewerTraderId.HasValue)
+        {
+            return rows;
+        }
+
+        var myListingIds = rows
+            .Where(r => r.SellerTraderId == viewerTraderId.Value)
+            .Select(r => r.ListingId)
+            .ToList();
+        if (myListingIds.Count == 0)
+        {
+            return rows;
+        }
+
+        var activeBids = await _db.Bids
+            .AsNoTracking()
+            .Include(b => b.Buyer)
+            .Where(b => myListingIds.Contains(b.ListingId) && b.Status == BidStatus.Active)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var sellerBidByListing = new Dictionary<Guid, (decimal Amount, string BuyerLabel)>();
+        foreach (var bid in activeBids)
+        {
+            if (bid.Buyer is null)
+            {
+                continue;
+            }
+
+            var label = await GetPublicTraderLabelAsync(bid.Buyer, cancellationToken).ConfigureAwait(false);
+            sellerBidByListing[bid.ListingId] = (bid.Amount, label);
+        }
+
+        return rows
+            .Select(r =>
+                sellerBidByListing.TryGetValue(r.ListingId, out var bid)
+                    ? r with
+                    {
+                        ActiveBidAmount = bid.Amount,
+                        ActiveBidBuyerDisplayName = bid.BuyerLabel,
+                    }
+                    : r)
             .ToList();
     }
 
@@ -391,7 +440,6 @@ public sealed class MarketPetDataStore : IMarketPetStore
             PetId = petId,
             SellerTraderId = traderId,
             AskingPrice = askingPrice,
-            CreatedAt = DateTimeOffset.UtcNow,
             WithdrawnAt = null
         };
         _db.Listings.Add(listing);
@@ -478,6 +526,16 @@ public sealed class MarketPetDataStore : IMarketPetStore
                 await PublishFundsLinkedAsync(prior, cancellationToken).ConfigureAwait(false);
             }
 
+            await PublishPeerTradeOrderMatchedAsync(
+                trade.TradeId,
+                trade.PetId,
+                PeerTradeSymbol(listing.Pet),
+                trade.Price,
+                trade.ExecutedAt,
+                buyer.ExternalUserId,
+                listing.Seller.ExternalUserId,
+                cancellationToken).ConfigureAwait(false);
+
             return new CrossTradePlaceResult(trade);
         }
 
@@ -515,8 +573,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
             ListingId = listing.Id,
             BuyerTraderId = traderId,
             Amount = amount,
-            Status = BidStatus.Active,
-            CreatedAt = DateTimeOffset.UtcNow
+            Status = BidStatus.Active
         };
         _db.Bids.Add(bid);
         await AddBidReceivedNotificationAsync(listing, bid, buyer, cancellationToken).ConfigureAwait(false);
@@ -603,10 +660,29 @@ public sealed class MarketPetDataStore : IMarketPetStore
         await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         await PublishFundsLinkedAsync(seller, cancellationToken).ConfigureAwait(false);
-        return new TradeResultRow(trade.Id, trade.PetId, trade.BuyerTraderId, trade.SellerTraderId, trade.Price);
+        await PublishPeerTradeOrderMatchedAsync(
+            trade.Id,
+            trade.PetId,
+            PeerTradeSymbol(listing.Pet),
+            trade.Price,
+            trade.ExecutedAt,
+            buyer.ExternalUserId,
+            seller.ExternalUserId,
+            cancellationToken).ConfigureAwait(false);
+
+        return new TradeResultRow(
+            trade.Id,
+            trade.PetId,
+            trade.BuyerTraderId,
+            trade.SellerTraderId,
+            trade.Price,
+            trade.ExecutedAt);
     }
 
-    public async Task<bool> RejectBidAsync(Guid traderId, Guid listingId, CancellationToken cancellationToken = default)
+    public async Task<(bool ok, Guid? buyerTraderId)> RejectBidAsync(
+        Guid traderId,
+        Guid listingId,
+        CancellationToken cancellationToken = default)
     {
         await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var listing = await _db.Listings
@@ -617,7 +693,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
             .ConfigureAwait(false);
         if (listing is null || listing.WithdrawnAt is not null || listing.SellerTraderId != traderId)
         {
-            return false;
+            return (false, null);
         }
 
         var bid = await _db.Bids
@@ -628,12 +704,13 @@ public sealed class MarketPetDataStore : IMarketPetStore
             .ConfigureAwait(false);
         if (bid is null || bid.Amount >= listing.AskingPrice)
         {
-            return false;
+            return (false, null);
         }
 
         await ReleaseBidLockAsync(bid, cancellationToken).ConfigureAwait(false);
         bid.Status = BidStatus.Rejected;
         await AddBidRejectedNotificationAsync(listing, bid, cancellationToken).ConfigureAwait(false);
+        await AddSellerRejectedBidNotificationAsync(listing, bid, cancellationToken).ConfigureAwait(false);
         await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (bid.Buyer is not null)
@@ -641,7 +718,7 @@ public sealed class MarketPetDataStore : IMarketPetStore
             await PublishFundsLinkedAsync(bid.Buyer, cancellationToken).ConfigureAwait(false);
         }
 
-        return true;
+        return (true, bid.BuyerTraderId);
     }
 
     public async Task<PetAnalysisRow?> GetPetAnalysisAsync(
@@ -748,6 +825,50 @@ public sealed class MarketPetDataStore : IMarketPetStore
         }
 
         return rows;
+    }
+
+    public async Task<IReadOnlyList<PetResaleTradeHistoryRow>> GetResaleTradesForExternalUserAsync(
+        string externalUserSub,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(externalUserSub))
+        {
+            return [];
+        }
+
+        const int maxRows = 200;
+        var trades = await _db.Trades
+            .AsNoTracking()
+            .Include(t => t.Buyer)
+            .Include(t => t.Seller)
+            .Include(t => t.Pet!)
+            .ThenInclude(p => p.Breed)
+            .Where(t =>
+                t.Buyer != null
+                && t.Seller != null
+                && (t.Buyer.ExternalUserId == externalUserSub || t.Seller.ExternalUserId == externalUserSub))
+            .OrderByDescending(t => t.ExecutedAt)
+            .Take(maxRows)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var list = new List<PetResaleTradeHistoryRow>(trades.Count);
+        foreach (var t in trades)
+        {
+            var breedName = t.Pet?.Breed?.Name;
+            var symbol = string.IsNullOrWhiteSpace(breedName) ? "PET_RESALE" : $"PET/{breedName}";
+            list.Add(
+                new PetResaleTradeHistoryRow(
+                    t.Id,
+                    symbol,
+                    t.Price,
+                    1,
+                    t.ExecutedAt,
+                    t.Buyer!.ExternalUserId ?? string.Empty,
+                    t.Seller!.ExternalUserId ?? string.Empty));
+        }
+
+        return list;
     }
 
     public async Task<IReadOnlyList<NotificationRow>> GetNotificationsAsync(
@@ -859,11 +980,12 @@ public sealed class MarketPetDataStore : IMarketPetStore
             return [];
         }
 
-        var seconds = Math.Max(1, _options.ValuationTickSeconds);
-        var tickYears = seconds / (365.25m * 24m * 3600m);
+        var tickYears = _options.AgeYearsEveryMinute > 0m
+            ? _options.AgeYearsEveryMinute
+            : TradingPetsOptions.DefaultAgeYearsEveryMinute;
 
         var affected = new List<Guid>();
-        foreach (var pet in pets.Where(p => p.Breed is not null))
+        foreach (var pet in pets.Where(p => p.Breed is not null && !p.IsExpired))
         {
             var breed = pet.Breed!;
             pet.AgeYears += tickYears;
@@ -1089,7 +1211,79 @@ public sealed class MarketPetDataStore : IMarketPetStore
         };
         _db.Trades.Add(trade);
         await AddCrossTradeNotificationsAsync(listing, trade, buyer, seller, cancellationToken).ConfigureAwait(false);
-        return new TradeResultRow(trade.Id, trade.PetId, trade.BuyerTraderId, trade.SellerTraderId, trade.Price);
+        return new TradeResultRow(
+            trade.Id,
+            trade.PetId,
+            trade.BuyerTraderId,
+            trade.SellerTraderId,
+            trade.Price,
+            trade.ExecutedAt);
+    }
+
+    private static string PeerTradeSymbol(Pet? pet)
+    {
+        var breed = pet?.Breed?.Name;
+        return string.IsNullOrWhiteSpace(breed) ? "PET_RESALE" : $"PET/{breed.Trim()}";
+    }
+
+    private async Task PublishPeerTradeOrderMatchedAsync(
+        Guid tradeId,
+        Guid petId,
+        string symbol,
+        decimal price,
+        DateTimeOffset executedAt,
+        string? buyerUserId,
+        string? sellerUserId,
+        CancellationToken cancellationToken)
+    {
+        if (_lifecycle is null)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(buyerUserId) || string.IsNullOrWhiteSpace(sellerUserId))
+        {
+            _logger.LogWarning(
+                "Peer trade {TradeId} committed but lifecycle event was skipped (buyer or seller has no ExternalUserId).",
+                tradeId);
+            return;
+        }
+
+        var correlationId = tradeId.ToString("N");
+        var buyOrderId = DerivePeerSyntheticOrderId(tradeId, 0x01);
+        var sellOrderId = DerivePeerSyntheticOrderId(tradeId, 0x02);
+        var evt = new OrderMatched(
+            Guid.NewGuid(),
+            executedAt,
+            correlationId,
+            "market-service",
+            tradeId,
+            buyOrderId,
+            sellOrderId,
+            buyerUserId.Trim(),
+            sellerUserId.Trim(),
+            petId,
+            symbol,
+            price,
+            1,
+            executedAt);
+
+        try
+        {
+            await _lifecycle.PublishAsync(evt, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to publish OrderMatched for peer trade {TradeId}.", tradeId);
+        }
+    }
+
+    private static Guid DerivePeerSyntheticOrderId(Guid tradeId, byte tag)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        tradeId.TryWriteBytes(bytes);
+        bytes[15] ^= tag;
+        return new Guid(bytes);
     }
 
     private static string PetDisplayName(Pet? pet)
@@ -1186,6 +1380,34 @@ public sealed class MarketPetDataStore : IMarketPetStore
             cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task AddSellerRejectedBidNotificationAsync(Listing listing, Bid bid, CancellationToken cancellationToken)
+    {
+        if (listing.Seller is null)
+        {
+            return;
+        }
+
+        var buyer = bid.Buyer ?? await _db.Traders
+            .FirstOrDefaultAsync(t => t.Id == bid.BuyerTraderId, cancellationToken)
+            .ConfigureAwait(false);
+        if (buyer is null)
+        {
+            return;
+        }
+
+        var buyerLabel = await GetPublicTraderLabelAsync(buyer, cancellationToken).ConfigureAwait(false);
+        await AddNotificationAsync(
+            listing.SellerTraderId,
+            NotificationType.SellerRejectedBid,
+            listing.PetId,
+            PetDisplayName(listing.Pet),
+            bid.Amount,
+            bid.BuyerTraderId,
+            buyerLabel,
+            bid.Id.ToString(),
+            cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task AddTradeAcceptedNotificationsAsync(
         Listing listing,
         Trade trade,
@@ -1269,7 +1491,6 @@ public sealed class MarketPetDataStore : IMarketPetStore
             Amount = amount,
             CounterpartyTraderId = counterpartyId,
             CounterpartyDisplayName = counterpartyName,
-            CreatedAt = DateTimeOffset.UtcNow,
             Correlation = correlation
         });
         await Task.CompletedTask;

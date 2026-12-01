@@ -10,6 +10,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type PropsWithChildren,
 } from "react";
@@ -56,9 +57,10 @@ const Auth0ContextBridge = ({ children }: PropsWithChildren) => {
     null,
   );
   const [isBootstrappingAccount, setIsBootstrappingAccount] = useState(false);
-  const [bootstrappedUserId, setBootstrappedUserId] = useState<string | null>(
-    null,
-  );
+  /** Avoid duplicate bootstraps, but allow a second call when `user.email` arrives after the first (fixes placeholder trader-*@demo.local). */
+  const lastSuccessfulBootstrapKeyRef = useRef<string | null>(null);
+  /** Ignore stale bootstrap responses when deps change while a request is in flight (out-of-order completion left nonsense emails on the account row). */
+  const bootstrapSeqRef = useRef(0);
 
   const login = useCallback(async () => {
     const options: RedirectLoginOptions<AppState> = {
@@ -87,7 +89,6 @@ const Auth0ContextBridge = ({ children }: PropsWithChildren) => {
       setAccessToken(undefined);
       setIsResolvingAccessToken(false);
       setAccountSnapshot(null);
-      setBootstrappedUserId(null);
       setIsBootstrappingAccount(false);
       return;
     }
@@ -120,58 +121,85 @@ const Auth0ContextBridge = ({ children }: PropsWithChildren) => {
   }, [auth0]);
 
   useEffect(() => {
-    const userId = auth0.user?.sub ?? null;
-    if (!auth0.isAuthenticated || !accessToken || !userId) {
+    if (!auth0.isAuthenticated) {
+      lastSuccessfulBootstrapKeyRef.current = null;
       setIsBootstrappingAccount(false);
-      if (!auth0.isAuthenticated) {
-        setAccountSnapshot(null);
-        setBootstrappedUserId(null);
-      }
+      setAccountSnapshot(null);
       return;
     }
 
-    if (bootstrappedUserId === userId) {
+    const userId = auth0.user?.sub ?? null;
+
+    if (auth0.isLoading || !accessToken || !userId) {
+      setIsBootstrappingAccount(false);
       return;
     }
 
+    const seq = ++bootstrapSeqRef.current;
     let active = true;
     setAccountSnapshot((current) =>
       current?.userId === userId ? current : null,
     );
     setIsBootstrappingAccount(true);
 
-    void bootstrapDemoAccount(
-      {
-        displayName: pickFriendlyDisplayName(auth0.user),
-        email: auth0.user?.email,
-      },
-      accessToken,
-    )
-      .then((snapshot) => {
-        if (active) {
-          setAccountSnapshot(snapshot);
-          setBootstrappedUserId(userId);
+    void (async () => {
+      let email = auth0.user?.email?.trim() ?? "";
+      if (!email) {
+        try {
+          const claims = await auth0.getIdTokenClaims();
+          const fromClaims =
+            typeof claims?.email === "string" ? claims.email.trim() : "";
+          if (fromClaims) {
+            email = fromClaims;
+          }
+        } catch {
+          /* ID token not ready yet; a later effect run may pick up email */
         }
-      })
-      .catch((error: unknown) => {
+      }
+
+      if (!active || seq !== bootstrapSeqRef.current) {
+        return;
+      }
+
+      const bootstrapKey = `${userId}\0${email}`;
+      if (lastSuccessfulBootstrapKeyRef.current === bootstrapKey) {
+        setIsBootstrappingAccount(false);
+        return;
+      }
+
+      try {
+        const snapshot = await bootstrapDemoAccount(
+          {
+            displayName: pickFriendlyDisplayName(auth0.user),
+            email: email || undefined,
+          },
+          accessToken,
+        );
+        if (!active || seq !== bootstrapSeqRef.current) {
+          return;
+        }
+        setAccountSnapshot(snapshot);
+        lastSuccessfulBootstrapKeyRef.current = bootstrapKey;
+      } catch (error: unknown) {
         console.error("Failed to bootstrap demo trading account.", error);
-      })
-      .finally(() => {
-        if (active) {
+      } finally {
+        if (active && seq === bootstrapSeqRef.current) {
           setIsBootstrappingAccount(false);
         }
-      });
+      }
+    })();
 
     return () => {
       active = false;
     };
   }, [
     accessToken,
+    auth0,
     auth0.isAuthenticated,
+    auth0.isLoading,
     auth0.user,
     auth0.user?.email,
     auth0.user?.sub,
-    bootstrappedUserId,
   ]);
 
   const authError = auth0.error ? auth0.error.message : null;
